@@ -1,5 +1,5 @@
-#ifndef PIPEWIRE_STREAM_H
-#define PIPEWIRE_STREAM_H
+#ifndef PIPEWIRE_GD_STREAM_H
+#define PIPEWIRE_GD_STREAM_H
 
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/classes/image.hpp>
@@ -57,4 +57,4 @@ protected:
 
 } // namespace godot
 
-#endif // PIPEWIRE_STREAM_H
+#endif // PIPEWIRE_GD_STREAM_H

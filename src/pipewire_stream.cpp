@@ -1,8 +1,8 @@
 #include "pipewire_stream.h"
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/classes/image.hpp>
-
 #include <pipewire/pipewire.h>
+#include <pipewire/stream.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/debug/types.h>
 #include <spa/param/props.h>
@@ -19,7 +19,7 @@ struct StreamData {
     int stride;
     int counter;
     bool is_sender;
-    
+
     // For receiver
     std::vector<uint8_t> last_frame;
     bool has_new_frame;
@@ -87,7 +87,7 @@ static void on_receiver_process(void *userdata) {
 // Called when format is negotiated
 static void on_param_changed(void *userdata, uint32_t id, const struct spa_pod *param) {
     StreamData *data = (StreamData *)userdata;
-    
+
     if (param == NULL || id != SPA_PARAM_Format)
         return;
 
@@ -125,7 +125,7 @@ static const struct pw_stream_events receiver_stream_events = {
     .process = on_receiver_process,
 };
 
-PipeWireStream::PipeWireStream() 
+PipeWireStream::PipeWireStream()
     : thread_loop(nullptr), stream(nullptr), core(nullptr), registry(nullptr),
       stream_data(nullptr), initialized(false), is_sender(false),
       width(0), height(0) {
@@ -208,13 +208,16 @@ bool PipeWireStream::create_sender(const String &name, int w, int h) {
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
     const struct spa_pod *params[1];
 
+    const struct spa_rectangle sender_size = SPA_RECTANGLE(width, height);
+    const struct spa_fraction sender_fps = SPA_FRACTION(30, 1);
+
     params[0] = (const struct spa_pod *)spa_pod_builder_add_object(&b,
         SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
         SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
         SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
         SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_RGBA),
-        SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&SPA_RECTANGLE(width, height)),
-        SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&SPA_FRACTION(30, 1))
+        SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&sender_size),
+        SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&sender_fps)
     );
 
     // Connect
@@ -261,7 +264,7 @@ bool PipeWireStream::send_image(const Ref<Image> &image) {
     // TODO: Implement actual image sending
     // For now, the test pattern in on_sender_process is being used
     // This would involve getting a buffer and copying image data to it
-    
+
     UtilityFunctions::print("PipeWire: send_image not yet implemented (using test pattern)");
     return true;
 }
@@ -355,6 +358,13 @@ bool PipeWireStream::create_receiver(const String &sender_name) {
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
     const struct spa_pod *params[1];
 
+    const struct spa_rectangle recv_size_def = SPA_RECTANGLE(1920, 1080);
+    const struct spa_rectangle recv_size_min = SPA_RECTANGLE(1, 1);
+    const struct spa_rectangle recv_size_max = SPA_RECTANGLE(4096, 4096);
+    const struct spa_fraction recv_fps_def = SPA_FRACTION(30, 1);
+    const struct spa_fraction recv_fps_min = SPA_FRACTION(0, 1);
+    const struct spa_fraction recv_fps_max = SPA_FRACTION(120, 1);
+
     params[0] = (const struct spa_pod *)spa_pod_builder_add_object(&b,
         SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
         SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
@@ -365,20 +375,20 @@ bool PipeWireStream::create_receiver(const String &sender_name) {
             SPA_VIDEO_FORMAT_RGB,
             SPA_VIDEO_FORMAT_BGR),
         SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(
-            &SPA_RECTANGLE(1920, 1080),
-            &SPA_RECTANGLE(1, 1),
-            &SPA_RECTANGLE(4096, 4096)),
+            &recv_size_def,
+            &recv_size_min,
+            &recv_size_max),
         SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(
-            &SPA_FRACTION(30, 1),
-            &SPA_FRACTION(0, 1),
-            &SPA_FRACTION(120, 1))
+            &recv_fps_def,
+            &recv_fps_min,
+            &recv_fps_max)
     );
 
     // Connect to any available sender (or specific one if name provided)
     if (pw_stream_connect(stream,
                          PW_DIRECTION_INPUT,
                          PW_ID_ANY,
-                         (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | 
+                         (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT |
                                                PW_STREAM_FLAG_MAP_BUFFERS),
                          params, 1) < 0) {
         UtilityFunctions::print("PipeWire: Failed to connect receiver stream");
@@ -417,13 +427,13 @@ Ref<Image> PipeWireStream::receive_image() {
 
     // Create Image from received data
     Ref<Image> img = Image::create(data->width, data->height, false, Image::FORMAT_RGBA8);
-    
+
     // Copy data
     PackedByteArray byte_array;
     byte_array.resize(data->last_frame.size());
     memcpy(byte_array.ptrw(), data->last_frame.data(), data->last_frame.size());
     img->set_data(data->width, data->height, false, Image::FORMAT_RGBA8, byte_array);
-    
+
     data->has_new_frame = false;
     return img;
 }
@@ -466,13 +476,13 @@ void PipeWireStream::_bind_methods() {
     ClassDB::bind_method(D_METHOD("create_sender", "name", "width", "height"), &PipeWireStream::create_sender);
     ClassDB::bind_method(D_METHOD("send_image", "image"), &PipeWireStream::send_image);
     ClassDB::bind_method(D_METHOD("release_sender"), &PipeWireStream::release_sender);
-    
+
     // Receiver methods
     ClassDB::bind_method(D_METHOD("create_receiver", "sender_name"), &PipeWireStream::create_receiver, DEFVAL(""));
     ClassDB::bind_method(D_METHOD("receive_image"), &PipeWireStream::receive_image);
     ClassDB::bind_method(D_METHOD("get_sender_list"), &PipeWireStream::get_sender_list);
     ClassDB::bind_method(D_METHOD("release_receiver"), &PipeWireStream::release_receiver);
-    
+
     // Common methods
     ClassDB::bind_method(D_METHOD("is_initialized"), &PipeWireStream::is_initialized);
     ClassDB::bind_method(D_METHOD("get_width"), &PipeWireStream::get_width);
