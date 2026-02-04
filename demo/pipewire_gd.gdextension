@@ -1,0 +1,9 @@
+[configuration]
+
+entry_symbol = "pipewire_gd_library_init"
+compatibility_minimum = "4.2"
+
+[libraries]
+
+linux.debug.x86_64 = "res://bin/libpipewire_gd.linux.template_debug.x86_64.so"
+linux.release.x86_64 = "res://bin/libpipewire_gd.linux.template_release.x86_64.so"
