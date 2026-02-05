@@ -1,4 +1,6 @@
 #include "pipewire_stream.h"
+#include "pipewire_texture.h"
+#include "pipewire_viewport.h"
 
 #include <gdextension_interface.h>
 #include <godot_cpp/core/defs.hpp>
@@ -13,6 +15,8 @@ void initialize_pipewire_gd_module(ModuleInitializationLevel p_level) {
     }
 
     ClassDB::register_class<PipeWireStream>();
+    ClassDB::register_class<PipeWireTexture>();
+    ClassDB::register_class<PipeWireViewport>();
 }
 
 void uninitialize_pipewire_gd_module(ModuleInitializationLevel p_level) {

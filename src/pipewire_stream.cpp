@@ -4,10 +4,16 @@
 #include <pipewire/pipewire.h>
 #include <pipewire/stream.h>
 #include <spa/param/video/format-utils.h>
+#include <spa/param/buffers.h>
+#include <spa/buffer/buffer.h>
 #include <spa/debug/types.h>
 #include <spa/param/props.h>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <vector>
+#include <sys/mman.h>
 
 using namespace godot;
 
@@ -19,6 +25,9 @@ struct StreamData {
     int stride;
     int counter;
     bool is_sender;
+    bool has_send_frame;
+    std::vector<uint8_t> send_frame;
+    std::mutex send_mutex;
 
     // For receiver
     std::vector<uint8_t> last_frame;
@@ -31,35 +40,110 @@ static void on_sender_process(void *userdata) {
     StreamData *data = (StreamData *)userdata;
     struct pw_buffer *b;
     struct spa_buffer *buf;
+    static bool logged_null = false;
+    static bool logged_ready = false;
+    static bool logged_type = false;
+    static int frame_count = 0;
 
     if ((b = pw_stream_dequeue_buffer(data->stream)) == NULL) {
+        fprintf(stderr, "on_sender_process: NO BUFFER AVAILABLE\n");
         return;
     }
+    if (frame_count % 30 == 0){
+        fprintf(stderr, "Frame %d: maxsize=%u,data=%p, type=%u\n", frame_count, b->buffer->datas[0].maxsize, b->buffer->datas[0].data, b->buffer->datas[0].type);
+    }
+    frame_count++;
 
     buf = b->buffer;
-    if (buf->datas[0].data == NULL) {
+    if (buf->datas[0].chunk == NULL) {
+        if (!logged_null) {
+            logged_null = true;
+            fprintf(stderr, "PipeWire sender: buffer chunk is null\n");
+        }
         pw_stream_queue_buffer(data->stream, b);
         return;
     }
+    const size_t frame_size = (size_t)data->stride * (size_t)data->height;
+    const size_t max_size = buf->datas[0].maxsize;
+    if (max_size == 0) {
+        if (!logged_null) {
+            logged_null = true;
+            fprintf(stderr, "PipeWire sender: buffer maxsize is 0\n");
+        }
+        if (!logged_type) {
+            logged_type = true;
+            fprintf(stderr, "PipeWire sender: data type=%u flags=0x%x fd=%lld\n",
+                buf->datas[0].type,
+                buf->datas[0].flags,
+                (long long)buf->datas[0].fd);
+        }
+        pw_stream_queue_buffer(data->stream, b);
+        return;
+    }
+    if (!logged_ready) {
+        logged_ready = true;
+        fprintf(stderr, "PipeWire sender: buffer ready, maxsize=%d type=%u\n",
+            (int)buf->datas[0].maxsize,
+            buf->datas[0].type);
+    }
+    void *data_ptr = buf->datas[0].data;
+    bool mapped = false;
+    if (data_ptr == NULL && buf->datas[0].type == SPA_DATA_MemFd && buf->datas[0].fd >= 0) {
+        data_ptr = mmap(nullptr, max_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+            buf->datas[0].fd, buf->datas[0].mapoffset);
+        if (data_ptr == MAP_FAILED) {
+            if (!logged_null) {
+                logged_null = true;
+                fprintf(stderr, "PipeWire sender: mmap failed for memfd\n");
+            }
+            pw_stream_queue_buffer(data->stream, b);
+            return;
+        }
+        mapped = true;
+    }
+    if (data_ptr == NULL) {
+        if (!logged_null) {
+            logged_null = true;
+            fprintf(stderr, "PipeWire sender: buffer data is null\n");
+        }
+        pw_stream_queue_buffer(data->stream, b);
+        return;
+    }
+    uint8_t *dest = (uint8_t *)data_ptr;
+    bool copied = false;
 
-    // Generate test pattern for now (will be replaced by send_image)
-    uint8_t *dest = (uint8_t *)buf->datas[0].data;
-    for (int y = 0; y < data->height; y++) {
-        uint8_t *row = dest + y * data->stride;
-        for (int x = 0; x < data->width; x++) {
-            int offset = (data->counter + x + y) % 255;
-            row[x * 4 + 0] = offset;               // R
-            row[x * 4 + 1] = (offset + 85) % 255;  // G
-            row[x * 4 + 2] = (offset + 170) % 255; // B
-            row[x * 4 + 3] = 255;                  // A
+    if (data->has_send_frame) {
+        std::lock_guard<std::mutex> lock(data->send_mutex);
+        const size_t copy_size = (max_size > 0 && max_size < frame_size) ? max_size : frame_size;
+        if (data->send_frame.size() >= copy_size) {
+            memcpy(dest, data->send_frame.data(), copy_size);
+            copied = true;
+        }
+    }
+
+    if (!copied) {
+        // Generate test pattern if no image has been provided yet.
+        for (int y = 0; y < data->height; y++) {
+            uint8_t *row = dest + y * data->stride;
+            for (int x = 0; x < data->width; x++) {
+                int offset = (data->counter + x + y) % 255;
+                row[x * 4 + 0] = offset;               // R
+                row[x * 4 + 1] = (offset + 85) % 255;  // G
+                row[x * 4 + 2] = (offset + 170) % 255; // B
+                row[x * 4 + 3] = 255;                  // A
+            }
         }
     }
 
     buf->datas[0].chunk->offset = 0;
     buf->datas[0].chunk->stride = data->stride;
-    buf->datas[0].chunk->size = data->stride * data->height;
+    const size_t chunk_size = (max_size > 0 && max_size < frame_size) ? max_size : frame_size;
+    buf->datas[0].chunk->size = chunk_size;
 
     pw_stream_queue_buffer(data->stream, b);
+    if (mapped) {
+        munmap(data_ptr, max_size);
+    }
     data->counter++;
 }
 
@@ -97,15 +181,16 @@ static void on_param_changed(void *userdata, uint32_t id, const struct spa_pod *
     data->stride = data->format.size.width * 4; // RGBA
     data->width = data->format.size.width;
     data->height = data->format.size.height;
+    fprintf(stderr, "PipeWire format: %dx%d stride=%d\n", data->width, data->height, data->stride);
 }
 
 // Stream state changed callback
 static void on_state_changed(void *userdata, enum pw_stream_state old,
                              enum pw_stream_state state, const char *error) {
     if (state == PW_STREAM_STATE_ERROR) {
-        UtilityFunctions::print("PipeWire stream error: ", error ? error : "unknown");
+        fprintf(stderr, "PipeWire stream error: %s\n", error ? error : "unknown");
     } else if (state == PW_STREAM_STATE_STREAMING) {
-        UtilityFunctions::print("PipeWire stream is now streaming");
+        fprintf(stderr, "PipeWire stream is now streaming\n");
     }
 }
 
@@ -169,6 +254,7 @@ bool PipeWireStream::create_sender(const String &name, int w, int h) {
         PW_KEY_MEDIA_TYPE, "Video",
         PW_KEY_MEDIA_CATEGORY, "Source",
         PW_KEY_MEDIA_ROLE, "Screen",
+        PW_KEY_MEDIA_CLASS, "Video/Source",
         PW_KEY_NODE_NAME, name.utf8().get_data(),
         PW_KEY_NODE_DESCRIPTION, "Godot PipeWire Sender",
         nullptr
@@ -182,6 +268,7 @@ bool PipeWireStream::create_sender(const String &name, int w, int h) {
     data->counter = 0;
     data->is_sender = true;
     data->has_new_frame = false;
+    data->has_send_frame = false;
     stream_data = data;
 
     // Create stream
@@ -206,7 +293,10 @@ bool PipeWireStream::create_sender(const String &name, int w, int h) {
     // Build format params
     uint8_t buffer[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
-    const struct spa_pod *params[1];
+    // Build buffer params
+    uint8_t buffer2[1024];
+    struct spa_pod_builder b2 = SPA_POD_BUILDER_INIT(buffer2, sizeof(buffer2));
+    const struct spa_pod *params[2];
 
     const struct spa_rectangle sender_size = SPA_RECTANGLE(width, height);
     const struct spa_fraction sender_fps = SPA_FRACTION(30, 1);
@@ -219,13 +309,23 @@ bool PipeWireStream::create_sender(const String &name, int w, int h) {
         SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&sender_size),
         SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&sender_fps)
     );
+    params[1] = (const struct spa_pod *)spa_pod_builder_add_object(&b2,
+        SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+        SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(8, 2, 32),
+        SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
+        SPA_PARAM_BUFFERS_size, SPA_POD_Int(width * height * 4),
+        SPA_PARAM_BUFFERS_stride, SPA_POD_Int(width * 4),
+        SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
+        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd))
+    );
 
     // Connect
     if (pw_stream_connect(stream,
                          PW_DIRECTION_OUTPUT,
                          PW_ID_ANY,
-                         (enum pw_stream_flags)(PW_STREAM_FLAG_DRIVER | PW_STREAM_FLAG_MAP_BUFFERS),
-                         params, 1) < 0) {
+                         (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT |
+                                               PW_STREAM_FLAG_MAP_BUFFERS),
+                         params, 2) < 0) {
         UtilityFunctions::print("PipeWire: Failed to connect stream");
         pw_stream_destroy(stream);
         delete data;
@@ -245,6 +345,10 @@ bool PipeWireStream::create_sender(const String &name, int w, int h) {
         return false;
     }
 
+    pw_thread_loop_lock(thread_loop);
+    pw_stream_set_active(stream, true);
+    pw_thread_loop_unlock(thread_loop);
+
     initialized = true;
     UtilityFunctions::print("PipeWire sender created: ", name, " (", width, "x", height, ")");
     return true;
@@ -261,11 +365,37 @@ bool PipeWireStream::send_image(const Ref<Image> &image) {
         return false;
     }
 
-    // TODO: Implement actual image sending
-    // For now, the test pattern in on_sender_process is being used
-    // This would involve getting a buffer and copying image data to it
+    if (image->get_width() != width || image->get_height() != height) {
+        UtilityFunctions::print("PipeWire: Image size does not match stream size");
+        return false;
+    }
 
-    UtilityFunctions::print("PipeWire: send_image not yet implemented (using test pattern)");
+    Ref<Image> rgba_image = image;
+    if (image->get_format() != Image::FORMAT_RGBA8) {
+        rgba_image = image->duplicate();
+        rgba_image->convert(Image::FORMAT_RGBA8);
+    }
+
+    PackedByteArray bytes = rgba_image->get_data();
+    const size_t expected_size = (size_t)width * (size_t)height * 4;
+    if ((size_t)bytes.size() < expected_size) {
+        UtilityFunctions::print("PipeWire: Image data size is smaller than expected");
+        return false;
+    }
+
+    StreamData *data = (StreamData *)stream_data;
+    if (!data) {
+        UtilityFunctions::print("PipeWire: Stream data not initialized");
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(data->send_mutex);
+        data->send_frame.resize(expected_size);
+        memcpy(data->send_frame.data(), bytes.ptr(), expected_size);
+        data->has_send_frame = true;
+    }
+
     return true;
 }
 
@@ -389,6 +519,7 @@ bool PipeWireStream::create_receiver(const String &sender_name) {
                          PW_DIRECTION_INPUT,
                          PW_ID_ANY,
                          (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT |
+                                               PW_STREAM_FLAG_ALLOC_BUFFERS |
                                                PW_STREAM_FLAG_MAP_BUFFERS),
                          params, 1) < 0) {
         UtilityFunctions::print("PipeWire: Failed to connect receiver stream");
