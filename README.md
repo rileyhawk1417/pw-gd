@@ -41,7 +41,7 @@ sudo apt install libpipewire-0.3-dev build-essential scons git
 ### 2. Clone and Build
 
 ```bash
-git clone --recurse-submodules https://github.com/rileyhawk1417/pipewire-gd.git
+git clone --recurse-submodules https://github.com/rileyhawk1417/pw-gd.git
 cd pipewire-gd
 chmod +x build.sh
 ./build.sh
