@@ -1,5 +1,7 @@
 # PipeWire-GD
 
+**Warning:** This repo was mostly written with claude sonnet 4.5 & gpt 5.2 codex. So it is not perfect but it roughly works. 
+
 Native Linux PipeWire integration for Godot 4. Share video streams between applications using PipeWire.
 
 ## Features
@@ -39,7 +41,7 @@ sudo apt install libpipewire-0.3-dev build-essential scons git
 ### 2. Clone and Build
 
 ```bash
-git clone --recurse-submodules https://github.com/yourusername/pipewire-gd.git
+git clone --recurse-submodules https://github.com/rileyhawk1417/pipewire-gd.git
 cd pipewire-gd
 chmod +x build.sh
 ./build.sh
@@ -78,6 +80,11 @@ func _ready():
     sender.create_sender("my-godot-app", 1920, 1080)
     print("Sender created: ", sender.is_initialized())
 
+func _process(_delta):
+    # Example: send the current viewport image each frame (CPU path).
+    var img := get_viewport().get_texture().get_image()
+    sender.send_image(img)
+
 func _exit_tree():
     if sender:
         sender.release_sender()
@@ -112,6 +119,18 @@ func _process(_delta):
         texture = ImageTexture.create_from_image(img)
 ```
 
+### Helper Classes
+
+```gdscript
+# PipeWireViewport: streams a SubViewport each frame
+var pw_viewport := PipeWireViewport.new()
+pw_viewport.set_sender_name("my-godot-app")
+
+# PipeWireTexture: displays a PipeWire sender as an ImageTexture
+var pw_texture := PipeWireTexture.new()
+pw_texture.set_sender_name("some-sender-name")
+```
+
 ### List Available Senders
 
 ```bash
@@ -129,7 +148,7 @@ print(senders)
 
 **Sender Methods:**
 - `create_sender(name: String, width: int, height: int) -> bool` - Create a video sender
-- `send_image(image: Image) -> bool` - Send an image frame (TODO: not yet implemented, using test pattern)
+- `send_image(image: Image) -> bool` - Send an image frame (RGBA8)
 - `release_sender() -> void` - Close the sender
 
 **Receiver Methods:**
@@ -184,6 +203,17 @@ pw-top
 pw-dump
 ```
 
+### GStreamer test pipelines
+
+```bash
+# Basic viewer
+gst-launch-1.0 pipewiresrc path=my-godot-app ! videoconvert ! autovideosink
+
+# If negotiation fails, try forcing caps
+gst-launch-1.0 pipewiresrc path=my-godot-app ! videoconvert ! \
+  video/x-raw,format=RGBA,width=1920,height=1080,framerate=30/1 ! autovideosink
+```
+
 ### Build errors with godot-cpp
 
 Make sure you cloned with `--recurse-submodules` or run:
@@ -200,28 +230,25 @@ git submodule update --init --recursive
 - ✅ Format negotiation
 
 **TODO:**
-- ⏳ Actual image sending (currently sends test pattern)
 - ⏳ Registry-based sender discovery
-- ⏳ Convenience classes (PipeWireTexture, PipeWireViewport)
 - ⏳ GPU zero-copy via DMA-BUF
 
 ## Contributing
 
-Contributions welcome! This is an early project and there's lots to do.
+This project is being provided as is. If you want to take a crack at it knock yourself out, though dont expect much support as its a hobbyist project.
 
 Key areas that need work:
-1. Implementing actual image sending from Godot
-2. Registry discovery for listing available senders
-3. Better error handling
-4. Performance optimization
+1. Registry discovery for listing available senders
+2. Better error handling
+3. Performance optimization (it is CPU hungry once its connected to OBS as the sender)
 
 ## License
 
-[Choose your license - MIT recommended]
+MIT
 
 ## Credits
 
-- Inspired by [spout-gd](https://github.com/you-win/spout-gd) by you-win
+- Inspired by [spout-gd](https://github.com/you-win/spout-gd) by [you-win](https://github.com/you-win) 
 - Built with [godot-cpp](https://github.com/godotengine/godot-cpp)
 - Uses [PipeWire](https://pipewire.org/)
 
